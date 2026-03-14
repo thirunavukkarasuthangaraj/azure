@@ -1,0 +1,158 @@
+# ============================================================
+# Azure DevOps CI/CD Pipeline
+# Stages: Security Scan → Test → Build & Push → Deploy
+# ============================================================
+trigger:
+  branches:
+    include:
+      - main
+      - feature/*
+
+pr:
+  branches:
+    include:
+      - main
+
+variables:
+  pythonVersion: "3.12"
+  acrName: "$(ACR_NAME)"          # set in Azure DevOps Pipeline Variables
+  imageName: "secure-flask-app"
+  imageTag: "$(Build.BuildId)"
+
+pool:
+  vmImage: "ubuntu-latest"
+
+# ─────────────────────────────────────────
+# STAGE 1: Security Scanning (SAST + SCA)
+# ─────────────────────────────────────────
+stages:
+- stage: SecurityScan
+  displayName: "Security Scan"
+  jobs:
+  - job: SAST
+    displayName: "Static Analysis (Bandit)"
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: $(pythonVersion)
+
+    - script: pip install bandit
+      displayName: "Install Bandit"
+
+    - script: |
+        bandit -r app/ -f json -o bandit-report.json || true
+        bandit -r app/ -f txt
+      displayName: "Run Bandit SAST"
+
+    - task: PublishBuildArtifacts@1
+      inputs:
+        pathToPublish: bandit-report.json
+        artifactName: security-reports
+      condition: always()
+
+  - job: SCA
+    displayName: "Dependency Check (Safety)"
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: $(pythonVersion)
+
+    - script: pip install safety
+      displayName: "Install Safety"
+
+    - script: |
+        safety check -r app/requirements.txt --output text || true
+      displayName: "Run Safety SCA"
+
+# ─────────────────────────────────────────
+# STAGE 2: Unit Tests + Coverage
+# ─────────────────────────────────────────
+- stage: Test
+  displayName: "Test"
+  dependsOn: SecurityScan
+  jobs:
+  - job: UnitTests
+    displayName: "Pytest + Coverage"
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: $(pythonVersion)
+
+    - script: pip install -r app/requirements.txt -r requirements-dev.txt
+      displayName: "Install dependencies"
+
+    - script: |
+        pytest tests/ -v \
+          --cov=app \
+          --cov-report=xml:coverage.xml \
+          --cov-report=html:htmlcov \
+          --junitxml=test-results.xml
+      displayName: "Run tests"
+
+    - task: PublishTestResults@2
+      inputs:
+        testResultsFormat: JUnit
+        testResultsFiles: test-results.xml
+      condition: always()
+
+    - task: PublishCodeCoverageResults@2
+      inputs:
+        summaryFileLocation: coverage.xml
+      condition: always()
+
+# ─────────────────────────────────────────
+# STAGE 3: Build & Push Docker Image
+# ─────────────────────────────────────────
+- stage: Build
+  displayName: "Build & Push Image"
+  dependsOn: Test
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: DockerBuild
+    displayName: "Build and push to ACR"
+    steps:
+    - task: Docker@2
+      displayName: "Build Docker image"
+      inputs:
+        command: build
+        dockerfile: Dockerfile
+        tags: |
+          $(imageTag)
+          latest
+
+    - task: Docker@2
+      displayName: "Push to Azure Container Registry"
+      inputs:
+        command: push
+        containerRegistry: $(ACR_SERVICE_CONNECTION)  # set in DevOps service connections
+        repository: $(imageName)
+        tags: |
+          $(imageTag)
+          latest
+
+# ─────────────────────────────────────────
+# STAGE 4: Deploy to Azure Container Apps
+# ─────────────────────────────────────────
+- stage: Deploy
+  displayName: "Deploy"
+  dependsOn: Build
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployToACA
+    displayName: "Deploy to Azure Container Apps"
+    environment: production
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureCLI@2
+            displayName: "Deploy container app"
+            inputs:
+              azureSubscription: $(AZURE_SERVICE_CONNECTION)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                az containerapp update \
+                  --name $(imageName) \
+                  --resource-group $(RESOURCE_GROUP) \
+                  --image $(acrName).azurecr.io/$(imageName):$(imageTag)

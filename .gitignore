@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.env
+.venv/
+venv/
+htmlcov/
+.coverage
+coverage.xml
+test-results.xml
+bandit-report.json
+*.egg-info/
+dist/
