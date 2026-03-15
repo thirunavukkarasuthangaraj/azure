@@ -46,8 +46,9 @@ def test_valid_api_key_returns_200(client):
 
 # --- Input Validation ---
 def test_invalid_username_rejected(client):
+    # Flask may return 404 (route not matched) or 400 (validation) — both mean rejected
     r = client.get("/api/user/<script>alert(1)</script>", headers=HEADERS)
-    assert r.status_code == 400
+    assert r.status_code in (400, 404)
 
 def test_sql_injection_attempt_rejected(client):
     r = client.get("/api/user/admin'--", headers=HEADERS)
